@@ -15,6 +15,7 @@ from openpi.shared import array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
 
 logger = logging.getLogger("openpi")
+ADAPTER_INJECTION_SCALE = 5e-4
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -271,6 +272,8 @@ class Pi0(_model.BaseModel):
         observation: _model.Observation,
         *,
         noise: jnp.ndarray,
+        adapter_feature: jnp.ndarray | None = None,
+        adapter_gate: jnp.ndarray | None = None,
         num_steps: int | at.Int[at.Array, ""] = 10,
     ) -> _model.Actions:
         observation = _model.preprocess_observation(None, observation, train=False)
@@ -278,6 +281,24 @@ class Pi0(_model.BaseModel):
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
+        if adapter_feature is not None:
+            adapter_feature = jnp.asarray(adapter_feature)
+            if adapter_feature.ndim == 2:
+                adapter_feature = adapter_feature[jnp.newaxis, ...]
+            if adapter_feature.shape[1] != self.action_horizon:
+                raise ValueError(
+                    f"adapter_feature horizon {adapter_feature.shape[1]} does not match "
+                    f"action_horizon {self.action_horizon}."
+                )
+        if adapter_gate is not None:
+            adapter_gate = jnp.asarray(adapter_gate)
+            if adapter_gate.ndim == 2:
+                adapter_gate = adapter_gate[jnp.newaxis, ...]
+            if adapter_gate.shape[1] != self.action_horizon:
+                raise ValueError(
+                    f"adapter_gate horizon {adapter_gate.shape[1]} does not match "
+                    f"action_horizon {self.action_horizon}."
+                )
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
@@ -306,10 +327,18 @@ class Pi0(_model.BaseModel):
             positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
 
             (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
+                [None, suffix_tokens],
+                mask=full_attn_mask,
+                positions=positions,
+                kv_cache=kv_cache,
+                adapter_feature=adapter_feature,
+                adapter_gate=adapter_gate,
+                adapter_action_horizon=self.action_horizon,
+                adapter_scale=ADAPTER_INJECTION_SCALE,
             )
             assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            action_hidden = suffix_out[:, -self.action_horizon :]
+            v_t = self.action_out_proj(action_hidden)
 
             return x_t + dt * v_t, time + dt
 

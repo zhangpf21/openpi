@@ -35,9 +35,19 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
                 time.sleep(5)
 
     @override
-    def infer(self, obs: Dict, noise: float = None) -> Dict:  # noqa: UP006
+    def infer(
+        self,
+        obs: Dict,
+        noise: float = None,
+        adapter_feature: float = None,
+        adapter_gate: float = None,
+    ) -> Dict:  # noqa: UP006
         if noise is not None:
             obs = {**obs, "noise": noise}
+        if adapter_feature is not None:
+            obs = {**obs, "adapter_feature": adapter_feature}
+        if adapter_gate is not None:
+            obs = {**obs, "adapter_gate": adapter_gate}
         message = {"method": "infer", "obs": obs}
         data = self._packer.pack(message)
         self._ws.send(data)

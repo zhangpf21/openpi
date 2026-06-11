@@ -41,7 +41,13 @@ class Policy(BasePolicy):
         self._get_prefix_rep = nnx_utils.module_jit(model.get_prefix_rep)
 
     @override
-    def infer(self, obs: dict, noise: jnp.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(
+        self,
+        obs: dict,
+        noise: jnp.ndarray | None = None,
+        adapter_feature: jnp.ndarray | None = None,
+        adapter_gate: jnp.ndarray | None = None,
+    ) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -65,9 +71,23 @@ class Policy(BasePolicy):
         if noise is None:
             self._rng, sample_rng = jax.random.split(self._rng)
             noise = jax.random.normal(sample_rng, (batch_size, self.action_horizon, self.action_dim))
+        if adapter_feature is not None:
+            adapter_feature = jnp.asarray(adapter_feature)
+            if adapter_feature.ndim == 2:
+                adapter_feature = adapter_feature[jnp.newaxis, ...]
+        if adapter_gate is not None:
+            adapter_gate = jnp.asarray(adapter_gate)
+            if adapter_gate.ndim == 2:
+                adapter_gate = adapter_gate[jnp.newaxis, ...]
         outputs = {
             "state": inputs["state"],
-            "actions": self._sample_actions(_model.Observation.from_dict(inputs), noise=noise, **self._sample_kwargs),
+            "actions": self._sample_actions(
+                _model.Observation.from_dict(inputs),
+                noise=noise,
+                adapter_feature=adapter_feature,
+                adapter_gate=adapter_gate,
+                **self._sample_kwargs,
+            ),
         }
 
         # Unbatch and convert to np.ndarray.
@@ -113,8 +133,19 @@ class PolicyRecorder(_base_policy.BasePolicy):
         self._record_step = 0
 
     @override
-    def infer(self, obs: dict) -> dict:  # type: ignore[misc]
-        results = self._policy.infer(obs)
+    def infer(
+        self,
+        obs: dict,
+        noise: jnp.ndarray | None = None,
+        adapter_feature: jnp.ndarray | None = None,
+        adapter_gate: jnp.ndarray | None = None,
+    ) -> dict:  # type: ignore[misc]
+        results = self._policy.infer(
+            obs,
+            noise=noise,
+            adapter_feature=adapter_feature,
+            adapter_gate=adapter_gate,
+        )
 
         data = {"inputs": obs, "outputs": results}
         data = flax.traverse_util.flatten_dict(data, sep="/")

@@ -282,7 +282,19 @@ class Block(nn.Module):
     dropout_bdims: tuple[int, ...] = ()
 
     @nn.compact
-    def __call__(self, xs, kv_cache, positions, attn_mask, decode, deterministic=True):  # noqa: FBT002
+    def __call__(
+        self,
+        xs,
+        kv_cache,
+        positions,
+        attn_mask,
+        decode,
+        adapter_feature=None,
+        adapter_gate=None,
+        adapter_action_horizon=None,
+        adapter_scale=0.0,
+        deterministic=True,
+    ):  # noqa: FBT002
         xs = sharding.activation_sharding_constraint(xs)
         drop = nn.Dropout(self.dropout, self.dropout_bdims) if self.dropout else lambda x, _: x
 
@@ -319,6 +331,39 @@ class Block(nn.Module):
         xs = jax.tree.map(lambda x, y: x + y, xs, out)
         xs = sharding.activation_sharding_constraint(xs)
 
+        if adapter_feature is not None:
+            if adapter_action_horizon is None:
+                raise ValueError("adapter_action_horizon must be set when adapter_feature is provided.")
+
+            action_x = xs[1]
+            if action_x is None:
+                raise ValueError("adapter_feature was provided, but the action expert tokens are None.")
+            if adapter_feature.shape[1] != adapter_action_horizon:
+                raise ValueError(
+                    f"adapter_feature horizon {adapter_feature.shape[1]} does not match "
+                    f"adapter_action_horizon {adapter_action_horizon}."
+                )
+            if adapter_feature.shape[-1] != action_x.shape[-1]:
+                raise ValueError(
+                    f"adapter_feature dim {adapter_feature.shape[-1]} does not match "
+                    f"action hidden dim {action_x.shape[-1]}."
+                )
+
+            gate = adapter_gate
+            if gate is None:
+                gate = jnp.ones((*adapter_feature.shape[:-1], 1), dtype=adapter_feature.dtype)
+            if gate.shape[1] != adapter_action_horizon:
+                raise ValueError(
+                    f"adapter_gate horizon {gate.shape[1]} does not match "
+                    f"adapter_action_horizon {adapter_action_horizon}."
+                )
+
+            adapter_delta = jnp.tanh(adapter_feature).astype(action_x.dtype)
+            adapter_delta = jnp.asarray(adapter_scale, dtype=action_x.dtype) * gate.astype(action_x.dtype) * adapter_delta
+            xs = list(xs)
+            xs[1] = action_x.at[:, -adapter_action_horizon:, :].add(adapter_delta)
+            xs = sharding.activation_sharding_constraint(xs)
+
         return xs, kv_cache
 
 
@@ -347,14 +392,24 @@ class Module(nn.Module):
         block_cls = nn.remat(
             Block,
             prevent_cse=False,
-            static_argnums=(5,),  # 0=self, 5=deterministic
+            static_argnums=(5, 8, 10),  # 5=decode, 8=adapter_action_horizon, 10=deterministic
             policy=jax.checkpoint_policies.nothing_saveable,
         )
         self.layers = nn.scan(
             block_cls,
             variable_axes={"params": 0},
             split_rngs={"params": True, "dropout": True},
-            in_axes=(0, nn.broadcast, nn.broadcast, nn.broadcast),  # 0=kv_cache, 1=positions, 2=mask, 3=decode
+            in_axes=(
+                0,
+                nn.broadcast,
+                nn.broadcast,
+                nn.broadcast,
+                nn.broadcast,
+                nn.broadcast,
+                nn.broadcast,
+                nn.broadcast,
+                nn.broadcast,
+            ),  # 0=kv_cache, 1=positions, 2=mask, 3=decode
             length=self.configs[0].depth,
         )(
             configs=self.configs,
@@ -376,12 +431,28 @@ class Module(nn.Module):
         mask: at.Bool[at.Array, "b t s"],
         *,
         kv_cache: KVCache | None = None,
+        adapter_feature: at.Float[at.Array, "b ah d"] | None = None,
+        adapter_gate: at.Float[at.Array, "b ah _g"] | None = None,
+        adapter_action_horizon: int | None = None,
+        adapter_scale: float = 0.0,
         deterministic: bool = True,
     ) -> tuple[Sequence[at.Float[at.Array, "b _t _d"] | None], KVCache]:
         embedded = jax.tree.map(lambda e: e.astype(self.embed_dtype), embedded)
         mask = jnp.asarray(mask)[:, None, :, :]
 
-        embedded, kv_cache = self.layers(embedded, kv_cache, positions, mask, deterministic)
+        decode = kv_cache is not None
+        embedded, kv_cache = self.layers(
+            embedded,
+            kv_cache,
+            positions,
+            mask,
+            decode,
+            adapter_feature,
+            adapter_gate,
+            adapter_action_horizon,
+            adapter_scale,
+            deterministic,
+        )
 
         assert all(e.dtype == jnp.dtype(self.embed_dtype) for e in embedded if e is not None)
 

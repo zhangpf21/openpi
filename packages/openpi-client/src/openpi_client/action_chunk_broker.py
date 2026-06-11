@@ -25,9 +25,20 @@ class ActionChunkBroker(_base_policy.BasePolicy):
         self._last_results: Dict[str, np.ndarray] | None = None
 
     @override
-    def infer(self, obs: Dict, noise: float = None) -> Dict:  # noqa: UP006
+    def infer(
+        self,
+        obs: Dict,
+        noise: float = None,
+        adapter_feature: float = None,
+        adapter_gate: float = None,
+    ) -> Dict:  # noqa: UP006
         if self._last_results is None:
-            self._last_results = self._policy.infer(obs, noise)
+            self._last_results = self._policy.infer(
+                obs,
+                noise,
+                adapter_feature=adapter_feature,
+                adapter_gate=adapter_gate,
+            )
             self._cur_step = 0
 
         results = tree.map_structure(lambda x: x[self._cur_step, ...], self._last_results)
